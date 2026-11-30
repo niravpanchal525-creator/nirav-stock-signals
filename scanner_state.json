@@ -3,32 +3,12 @@
     "signal": "SELL",
     "candle_time": "2026-11-30T05:30:00+05:30"
   },
-  "SWING_BAJAJ-AUTO.NS": {
-    "signal": "SELL",
-    "candle_time": "2026-11-30T05:30:00+05:30"
-  },
   "SWING_BEL.NS": {
     "signal": "BUY",
     "candle_time": "2026-11-30T05:30:00+05:30"
   },
-  "SWING_COALINDIA.NS": {
-    "signal": "SELL",
-    "candle_time": "2026-11-30T05:30:00+05:30"
-  },
   "SWING_HCLTECH.NS": {
     "signal": "BUY",
-    "candle_time": "2026-11-30T05:30:00+05:30"
-  },
-  "SWING_SHRIRAMFIN.NS": {
-    "signal": "SELL",
-    "candle_time": "2026-11-30T05:30:00+05:30"
-  },
-  "SWING_TATASTEEL.NS": {
-    "signal": "SELL",
-    "candle_time": "2026-11-30T05:30:00+05:30"
-  },
-  "SWING_TMPV.NS": {
-    "signal": "SELL",
     "candle_time": "2026-11-30T05:30:00+05:30"
   }
 }
