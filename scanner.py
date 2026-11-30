@@ -4,7 +4,8 @@ import json
 import math
 import urllib.request
 import urllib.parse
-from datetime import datetime, timedelta, time
+import urllib.error
+from datetime import datetime, time
 from zoneinfo import ZoneInfo
 
 import pandas as pd
@@ -12,8 +13,9 @@ import numpy as np
 import yfinance as yf
 
 # ==========================================
-# NIRAV STOCK SIGNALS V2
-# Experimental signals - manual execution only
+# NIRAV STOCK SIGNALS V3
+# 50 NIFTY stocks | Intraday + Swing
+# Experimental | Manual execution only
 # ==========================================
 
 IST = ZoneInfo("Asia/Kolkata")
@@ -21,72 +23,151 @@ IST = ZoneInfo("Asia/Kolkata")
 MAX_TRADE_VALUE = 25000
 MAX_RISK_PER_TRADE = 223
 
-STOCKS = [
-    "RELIANCE.NS",
-    "HDFCBANK.NS",
-    "ICICIBANK.NS",
-    "INFY.NS",
-    "TCS.NS",
-]
-
 STATE_FILE = "scanner_state.json"
+
+# NIFTY 50 constituents - November 2026 reference list
+STOCKS = [
+    "ADANIENT.NS",
+    "ADANIPORTS.NS",
+    "APOLLOHOSP.NS",
+    "ASIANPAINT.NS",
+    "AXISBANK.NS",
+    "BAJAJ-AUTO.NS",
+    "BAJAJFINSV.NS",
+    "BAJFINANCE.NS",
+    "BEL.NS",
+    "BHARTIARTL.NS",
+    "BSE.NS",
+    "CIPLA.NS",
+    "COALINDIA.NS",
+    "DRREDDY.NS",
+    "EICHERMOT.NS",
+    "ETERNAL.NS",
+    "GRASIM.NS",
+    "HCLTECH.NS",
+    "HDFCBANK.NS",
+    "HDFCLIFE.NS",
+    "HINDALCO.NS",
+    "HINDUNILVR.NS",
+    "ICICIBANK.NS",
+    "INDIGO.NS",
+    "INFY.NS",
+    "ITC.NS",
+    "JIOFIN.NS",
+    "JSWSTEEL.NS",
+    "KOTAKBANK.NS",
+    "LT.NS",
+    "M&M.NS",
+    "MARUTI.NS",
+    "MAXHEALTH.NS",
+    "NESTLEIND.NS",
+    "NTPC.NS",
+    "ONGC.NS",
+    "POWERGRID.NS",
+    "RELIANCE.NS",
+    "SBILIFE.NS",
+    "SBIN.NS",
+    "SHRIRAMFIN.NS",
+    "SUNPHARMA.NS",
+    "TATACONSUM.NS",
+    "TATASTEEL.NS",
+    "TCS.NS",
+    "TECHM.NS",
+    "TITAN.NS",
+    "TMPV.NS",
+    "TRENT.NS",
+    "ULTRACEMCO.NS",
+]
 
 
 def now_ist():
     return datetime.now(IST)
 
 
+def timestamp():
+    return now_ist().strftime("%d-%m-%Y %H:%M:%S IST")
+
+
 def load_state():
     try:
         with open(STATE_FILE, "r") as f:
-            data = json.load(f)
-            return data if isinstance(data, dict) else {}
+            state = json.load(f)
+            return state if isinstance(state, dict) else {}
     except (FileNotFoundError, json.JSONDecodeError):
         return {}
 
 
 def save_state(state):
-    temp_file = STATE_FILE + ".tmp"
-    with open(temp_file, "w") as f:
+    temp = STATE_FILE + ".tmp"
+    with open(temp, "w") as f:
         json.dump(state, f, indent=2)
-    os.replace(temp_file, STATE_FILE)
+    os.replace(temp, STATE_FILE)
 
 
-def india_timestamp():
-    return now_ist().strftime("%d-%m-%Y %H:%M:%S IST")
+def download_batch(period, interval):
+    print(f"Downloading batch: {period}, {interval}")
 
-
-def download_data(symbol, period, interval):
     try:
         data = yf.download(
-            symbol,
+            tickers=STOCKS,
             period=period,
             interval=interval,
+            group_by="ticker",
             auto_adjust=True,
+            threads=True,
             progress=False,
-            threads=False,
+            timeout=45,
         )
 
         if data is None or data.empty:
-            return None
+            print("Batch returned no data.")
+            return {}
+
+        result = {}
 
         if isinstance(data.columns, pd.MultiIndex):
-            data.columns = data.columns.get_level_values(0)
+            level0 = data.columns.get_level_values(0)
+            level1 = data.columns.get_level_values(1)
 
-        required = ["Open", "High", "Low", "Close", "Volume"]
-        if not all(col in data.columns for col in required):
-            return None
+            for symbol in STOCKS:
+                try:
+                    if symbol in level0:
+                        stock = data[symbol].copy()
+                    elif symbol in level1:
+                        stock = data.xs(
+                            symbol, axis=1, level=1
+                        ).copy()
+                    else:
+                        continue
 
-        data = data[required].copy()
-        data = data.dropna(subset=["Open", "High", "Low", "Close"])
-        data = data[~data.index.duplicated(keep="last")]
-        data = data.sort_index()
+                    stock.columns = [
+                        str(c).title() for c in stock.columns
+                    ]
 
-        return data if not data.empty else None
+                    required = [
+                        "Open", "High", "Low", "Close", "Volume"
+                    ]
+
+                    if all(c in stock.columns for c in required):
+                        stock = stock[required].dropna(
+                            subset=["Open", "High", "Low", "Close"]
+                        )
+                        stock = stock.sort_index()
+                        if not stock.empty:
+                            result[symbol] = stock
+
+                except Exception as e:
+                    print(f"{symbol}: extraction error: {e}")
+
+        else:
+            print("Unexpected single-level batch response.")
+
+        print(f"Successfully downloaded {len(result)} stocks.")
+        return result
 
     except Exception as e:
-        print(f"{symbol}: Download error: {e}")
-        return None
+        print(f"Batch download error: {e}")
+        return {}
 
 
 def calculate_rsi(series, period=14):
@@ -95,15 +176,22 @@ def calculate_rsi(series, period=14):
     loss = -delta.clip(upper=0)
 
     avg_gain = gain.ewm(
-        alpha=1 / period, min_periods=period, adjust=False
+        alpha=1 / period,
+        min_periods=period,
+        adjust=False
     ).mean()
 
     avg_loss = loss.ewm(
-        alpha=1 / period, min_periods=period, adjust=False
+        alpha=1 / period,
+        min_periods=period,
+        adjust=False
     ).mean()
 
     rs = avg_gain / avg_loss.replace(0, np.nan)
     rsi = 100 - (100 / (1 + rs))
+
+    rsi = rsi.mask((avg_loss == 0) & (avg_gain > 0), 100)
+    rsi = rsi.mask((avg_gain == 0) & (avg_loss > 0), 0)
 
     return rsi.fillna(50)
 
@@ -111,10 +199,21 @@ def calculate_rsi(series, period=14):
 def add_indicators(data):
     data = data.copy()
 
-    data["EMA9"] = data["Close"].ewm(span=9, adjust=False).mean()
-    data["EMA21"] = data["Close"].ewm(span=21, adjust=False).mean()
-    data["EMA20"] = data["Close"].ewm(span=20, adjust=False).mean()
-    data["EMA50"] = data["Close"].ewm(span=50, adjust=False).mean()
+    data["EMA9"] = data["Close"].ewm(
+        span=9, adjust=False
+    ).mean()
+
+    data["EMA21"] = data["Close"].ewm(
+        span=21, adjust=False
+    ).mean()
+
+    data["EMA20"] = data["Close"].ewm(
+        span=20, adjust=False
+    ).mean()
+
+    data["EMA50"] = data["Close"].ewm(
+        span=50, adjust=False
+    ).mean()
 
     data["RSI"] = calculate_rsi(data["Close"])
 
@@ -140,33 +239,33 @@ def calculate_quantity(entry, stop):
     if not math.isfinite(risk_per_share) or risk_per_share <= 0:
         return 0
 
-    risk_quantity = math.floor(
+    risk_qty = math.floor(
         MAX_RISK_PER_TRADE / risk_per_share
     )
 
-    allocation_quantity = math.floor(
+    allocation_qty = math.floor(
         MAX_TRADE_VALUE / entry
     )
 
-    return max(0, min(risk_quantity, allocation_quantity))
+    return max(0, min(risk_qty, allocation_qty))
 
 
 def make_levels(price, atr, action):
     if not math.isfinite(atr) or atr <= 0:
         return None
 
-    risk_distance = atr * 1.5
+    distance = atr * 1.5
 
     if action == "BUY":
         entry = price
-        stop = entry - risk_distance
-        target1 = entry + (2 * risk_distance)
-        target2 = entry + (3 * risk_distance)
+        stop = entry - distance
+        target1 = entry + 2 * distance
+        target2 = entry + 3 * distance
     else:
         entry = price
-        stop = entry + risk_distance
-        target1 = entry - (2 * risk_distance)
-        target2 = entry - (3 * risk_distance)
+        stop = entry + distance
+        target1 = entry - 2 * distance
+        target2 = entry - 3 * distance
 
     quantity = calculate_quantity(entry, stop)
 
@@ -179,13 +278,19 @@ def make_levels(price, atr, action):
         "target1": target1,
         "target2": target2,
         "quantity": quantity,
-        "planned_risk": quantity * risk_distance,
+        "planned_risk": quantity * distance,
     }
 
 
 def apply_confirmation(
-    symbol, style, latest_buy, previous_buy,
-    latest_sell, previous_sell, candle_time, state
+    symbol,
+    style,
+    latest_buy,
+    previous_buy,
+    latest_sell,
+    previous_sell,
+    candle_time,
+    state,
 ):
     key = f"{style}_{symbol}"
 
@@ -206,12 +311,6 @@ def apply_confirmation(
 
     existing = state.get(key, {})
 
-    if (
-        existing.get("signal") == signal
-        and existing.get("candle_time") == candle_time
-    ):
-        return "WAIT - SAME CANDLE"
-
     if existing.get("signal") == signal:
         return "WAIT - ALREADY ALERTED"
 
@@ -223,64 +322,69 @@ def apply_confirmation(
     return signal
 
 
-def format_symbol(symbol):
-    return symbol.replace(".NS", "")
-
-
-def intraday_scan(symbol, state):
-    data = download_data(symbol, "5d", "5m")
-
-    if data is None:
-        return {
-            "symbol": symbol,
-            "style": "INTRADAY",
-            "signal": "NO DATA",
-        }
-
-    current_time = now_ist()
+def prepare_index(data):
+    data = data.copy()
 
     if data.index.tz is None:
         data.index = data.index.tz_localize("UTC")
 
     data.index = data.index.tz_convert(IST)
+    data = data[~data.index.duplicated(keep="last")]
+    return data.sort_index()
 
-    # Exclude candles that have not completed.
+
+def no_data(symbol, style, reason="NO DATA"):
+    return {
+        "symbol": symbol,
+        "style": style,
+        "signal": reason,
+    }
+
+
+def intraday_scan(symbol, raw_data, state):
+    if raw_data is None or raw_data.empty:
+        return no_data(symbol, "INTRADAY")
+
+    data = prepare_index(raw_data)
+    current = now_ist()
+
+    # A 5-minute candle is usable only after it has closed.
     completed_before = pd.Timestamp(
-        current_time.replace(second=0, microsecond=0)
+        current.replace(second=0, microsecond=0)
     ).floor("5min")
 
-    data = data[data.index + pd.Timedelta(minutes=5) <= completed_before]
+    data = data[
+        data.index + pd.Timedelta(minutes=5) <= completed_before
+    ]
 
-    # Keep regular NSE trading session only.
     data = data[
         (data.index.time >= time(9, 15))
         & (data.index.time <= time(15, 25))
     ]
 
-    today = data[data.index.date == current_time.date()].copy()
+    today = data[data.index.date == current.date()].copy()
+
+    if today.empty:
+        return no_data(symbol, "INTRADAY", "WAIT - NO TODAY DATA")
+
+    latest_timestamp = today.index[-1]
+
+    if current.time() < time(15, 30):
+        age = current - latest_timestamp.to_pydatetime()
+        if age.total_seconds() > 15 * 60:
+            return no_data(symbol, "INTRADAY", "WAIT - STALE DATA")
 
     if len(today) < 22:
-        return {
-            "symbol": symbol,
-            "style": "INTRADAY",
-            "signal": "WAIT - INSUFFICIENT DATA",
-        }
+        return no_data(
+            symbol, "INTRADAY", "WAIT - INSUFFICIENT DATA"
+        )
 
-    typical_price = (
+    typical = (
         today["High"] + today["Low"] + today["Close"]
     ) / 3
 
-    volume_sum = today["Volume"].sum()
-
-    if volume_sum <= 0:
-        return {
-            "symbol": symbol,
-            "style": "INTRADAY",
-            "signal": "WAIT - NO VOLUME",
-        }
-
     today["VWAP"] = (
-        (typical_price * today["Volume"]).cumsum()
+        (typical * today["Volume"]).cumsum()
         / today["Volume"].cumsum().replace(0, np.nan)
     )
 
@@ -288,20 +392,15 @@ def intraday_scan(symbol, state):
         today["Volume"].shift(1).rolling(20).mean()
     )
 
-    today = add_indicators(today)
-    today = today.dropna()
+    today = add_indicators(today).dropna()
 
     if len(today) < 2:
-        return {
-            "symbol": symbol,
-            "style": "INTRADAY",
-            "signal": "WAIT - INDICATORS",
-        }
+        return no_data(symbol, "INTRADAY", "WAIT - INDICATORS")
 
     previous = today.iloc[-2]
     latest = today.iloc[-1]
 
-    def buy_condition(row):
+    def buy(row):
         return (
             row["Close"] > row["VWAP"]
             and row["EMA9"] > row["EMA21"]
@@ -310,7 +409,7 @@ def intraday_scan(symbol, state):
             and row["Volume"] > 1.3 * row["VolumeAvg20"]
         )
 
-    def sell_condition(row):
+    def sell(row):
         return (
             row["Close"] < row["VWAP"]
             and row["EMA9"] < row["EMA21"]
@@ -319,22 +418,14 @@ def intraday_scan(symbol, state):
             and row["Volume"] > 1.3 * row["VolumeAvg20"]
         )
 
-    latest_buy = buy_condition(latest)
-    previous_buy = buy_condition(previous)
-
-    latest_sell = sell_condition(latest)
-    previous_sell = sell_condition(previous)
-
-    candle_time = latest.name.isoformat()
-
     signal = apply_confirmation(
         symbol,
         "INTRADAY",
-        latest_buy,
-        previous_buy,
-        latest_sell,
-        previous_sell,
-        candle_time,
+        buy(latest),
+        buy(previous),
+        sell(latest),
+        sell(previous),
+        latest.name.isoformat(),
         state,
     )
 
@@ -344,7 +435,7 @@ def intraday_scan(symbol, state):
         "signal": signal,
         "price": float(latest["Close"]),
         "rsi": float(latest["RSI"]),
-        "time": candle_time,
+        "time": latest.name.isoformat(),
     }
 
     if signal in ["BUY", "SELL"]:
@@ -362,53 +453,43 @@ def intraday_scan(symbol, state):
     return result
 
 
-def swing_scan(symbol, state):
-    data = download_data(symbol, "6mo", "1d")
+def swing_scan(symbol, raw_data, state):
+    if raw_data is None or raw_data.empty:
+        return no_data(symbol, "SWING")
 
-    if data is None:
-        return {
-            "symbol": symbol,
-            "style": "SWING",
-            "signal": "NO DATA",
-        }
+    data = prepare_index(raw_data)
+    current = now_ist()
 
-    current_time = now_ist()
+    # Exclude the still-forming daily candle before market close.
+    if current.time() < time(15, 30):
+        data = data[data.index.date < current.date()]
 
-    if data.index.tz is None:
-        data.index = data.index.tz_localize("UTC")
+    if data.empty:
+        return no_data(symbol, "SWING", "WAIT - NO DAILY DATA")
 
-    data.index = data.index.tz_convert(IST)
+    latest_date = data.index[-1].date()
 
-    # Exclude today's incomplete daily candle before market close.
-    if current_time.time() < time(15, 30):
-        data = data[data.index.date < current_time.date()]
+    if (current.date() - latest_date).days > 7:
+        return no_data(symbol, "SWING", "WAIT - STALE DATA")
 
     if len(data) < 55:
-        return {
-            "symbol": symbol,
-            "style": "SWING",
-            "signal": "WAIT - INSUFFICIENT DATA",
-        }
-
-    data = add_indicators(data)
+        return no_data(
+            symbol, "SWING", "WAIT - INSUFFICIENT DATA"
+        )
 
     data["VolumeAvg20"] = (
         data["Volume"].shift(1).rolling(20).mean()
     )
 
-    data = data.dropna()
+    data = add_indicators(data).dropna()
 
     if len(data) < 2:
-        return {
-            "symbol": symbol,
-            "style": "SWING",
-            "signal": "WAIT - INDICATORS",
-        }
+        return no_data(symbol, "SWING", "WAIT - INDICATORS")
 
     previous = data.iloc[-2]
     latest = data.iloc[-1]
 
-    def buy_condition(row):
+    def buy(row):
         return (
             row["Close"] > row["EMA20"]
             and row["EMA20"] > row["EMA50"]
@@ -416,29 +497,21 @@ def swing_scan(symbol, state):
             and row["Volume"] > 1.1 * row["VolumeAvg20"]
         )
 
-    def sell_condition(row):
+    def sell(row):
         return (
             row["Close"] < row["EMA20"]
             and row["EMA20"] < row["EMA50"]
             and 33 <= row["RSI"] <= 48
         )
 
-    latest_buy = buy_condition(latest)
-    previous_buy = buy_condition(previous)
-
-    latest_sell = sell_condition(latest)
-    previous_sell = sell_condition(previous)
-
-    candle_time = latest.name.isoformat()
-
     signal = apply_confirmation(
         symbol,
         "SWING",
-        latest_buy,
-        previous_buy,
-        latest_sell,
-        previous_sell,
-        candle_time,
+        buy(latest),
+        buy(previous),
+        sell(latest),
+        sell(previous),
+        latest.name.isoformat(),
         state,
     )
 
@@ -448,7 +521,7 @@ def swing_scan(symbol, state):
         "signal": signal,
         "price": float(latest["Close"]),
         "rsi": float(latest["RSI"]),
-        "time": candle_time,
+        "time": latest.name.isoformat(),
     }
 
     if signal in ["BUY", "SELL"]:
@@ -467,19 +540,18 @@ def swing_scan(symbol, state):
 
 
 def format_result(result):
-    symbol = format_symbol(result["symbol"])
-    style = result["style"]
-    signal = result["signal"]
-
-    message = f"{symbol} | {signal}"
+    symbol = result["symbol"].replace(".NS", "")
+    message = (
+        f"[{result['style']}] {symbol} | {result['signal']}"
+    )
 
     if "price" in result:
         message += f"\nPrice: Rs. {result['price']:.2f}"
 
-    if signal in ["BUY", "SELL"] and "quantity" in result:
+    if result["signal"] in ["BUY", "SELL"]:
         message += (
             f"\nEntry: Rs. {result['entry']:.2f}"
-            f"\nStop Loss: Rs. {result['stop']:.2f}"
+            f"\nStop: Rs. {result['stop']:.2f}"
             f"\nTarget 1: Rs. {result['target1']:.2f}"
             f"\nTarget 2: Rs. {result['target2']:.2f}"
             f"\nQuantity: {result['quantity']}"
@@ -492,7 +564,27 @@ def format_result(result):
     if "time" in result:
         message += f"\nCandle: {result['time']}"
 
-    return f"[{style}] {message}"
+    return message
+
+
+def split_message(message, limit=3900):
+    lines = message.split("\n")
+    chunks = []
+    current = ""
+
+    for line in lines:
+        candidate = current + ("\n" if current else "") + line
+
+        if len(candidate) > limit and current:
+            chunks.append(current)
+            current = line
+        else:
+            current = candidate
+
+    if current:
+        chunks.append(current)
+
+    return chunks
 
 
 def send_telegram(message):
@@ -504,76 +596,103 @@ def send_telegram(message):
 
     url = f"https://api.telegram.org/bot{token}/sendMessage"
 
-    payload = urllib.parse.urlencode({
-        "chat_id": chat_id,
-        "text": message,
-    }).encode("utf-8")
+    for chunk in split_message(message):
+        payload = urllib.parse.urlencode({
+            "chat_id": chat_id,
+            "text": chunk,
+        }).encode("utf-8")
 
-    request = urllib.request.Request(url, data=payload)
+        request = urllib.request.Request(url, data=payload)
 
-    with urllib.request.urlopen(request, timeout=20) as response:
-        result = json.loads(response.read().decode("utf-8"))
+        try:
+            with urllib.request.urlopen(
+                request, timeout=25
+            ) as response:
+                result = json.loads(
+                    response.read().decode("utf-8")
+                )
 
-    if not result.get("ok"):
-        raise RuntimeError("Telegram API did not confirm message delivery.")
+            if not result.get("ok"):
+                raise RuntimeError("Telegram rejected a message.")
+
+        except urllib.error.HTTPError as e:
+            error_body = e.read().decode("utf-8", errors="replace")
+            raise RuntimeError(
+                f"Telegram HTTP {e.code}: {error_body}"
+            ) from e
 
 
 def main():
-    print("NIRAV STOCK SIGNALS V2")
-    print("Scan time:", india_timestamp())
-    print("Experimental signals - manual execution only")
-    print("No orders will be placed.")
+    print("NIRAV STOCK SIGNALS V3")
+    print("Scan time:", timestamp())
+    print("Stocks:", len(STOCKS))
+    print("Manual execution only. No orders placed.")
 
     state = load_state()
+
+    # Two batch downloads instead of 100 individual requests.
+    intraday_data = download_batch("5d", "5m")
+    swing_data = download_batch("6mo", "1d")
+
     results = []
 
     for symbol in STOCKS:
-        print("Scanning intraday:", symbol)
+        print("Scanning:", symbol)
 
         try:
-            results.append(intraday_scan(symbol, state))
+            result = intraday_scan(
+                symbol, intraday_data.get(symbol), state
+            )
         except Exception as e:
             print(f"Intraday error {symbol}: {e}")
-            results.append({
-                "symbol": symbol,
-                "style": "INTRADAY",
-                "signal": "ERROR",
-            })
+            result = no_data(symbol, "INTRADAY", "ERROR")
 
-        print("Scanning swing:", symbol)
+        results.append(result)
 
         try:
-            results.append(swing_scan(symbol, state))
+            result = swing_scan(
+                symbol, swing_data.get(symbol), state
+            )
         except Exception as e:
             print(f"Swing error {symbol}: {e}")
-            results.append({
-                "symbol": symbol,
-                "style": "SWING",
-                "signal": "ERROR",
-            })
+            result = no_data(symbol, "SWING", "ERROR")
 
-    # Save state before sending notifications.
+        results.append(result)
+
     save_state(state)
 
-    message = (
-        "NIRAV STOCK SIGNALS - VERSION 2\n"
-        f"Scan time: {india_timestamp()}\n"
-        "Experimental technical signals\n"
-        "Manual execution only. No orders placed.\n"
-        "Confirmation: two consecutive completed candles.\n"
-        "SELL means review an existing holding only.\n"
-        "Scanner does not verify your actual holdings.\n\n"
+    intraday_count = sum(
+        1 for r in results if r["style"] == "INTRADAY"
     )
 
-    message += "\n".join(format_result(r) for r in results)
+    swing_count = sum(
+        1 for r in results if r["style"] == "SWING"
+    )
+
+    message = (
+        "NIRAV STOCK SIGNALS - VERSION 3\n"
+        f"Scan time: {timestamp()}\n"
+        f"Universe: {len(STOCKS)} NIFTY 50 stocks\n"
+        f"Intraday results: {intraday_count}\n"
+        f"Swing results: {swing_count}\n"
+        "Two completed candles required for confirmation.\n"
+        "Experimental signals - manual execution only.\n"
+        "No orders placed.\n"
+        "SELL means review an existing holding only.\n"
+        "Actual holdings are not connected.\n\n"
+    )
+
+    message += "\n\n".join(format_result(r) for r in results)
 
     message += (
-        "\n\nRisk limits are theoretical calculations, "
-        "not verified available funds or guaranteed losses."
+        "\n\nRisk estimates are theoretical. "
+        "They do not verify available Groww cash or margin. "
+        "Yahoo Finance data may be delayed or incomplete."
     )
 
     print(message)
     send_telegram(message)
+
     print("Telegram notification sent.")
 
 
