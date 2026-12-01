@@ -1,12 +1,14 @@
-
-name: NIRAV STOCK SIGNALS V2
+name: NIRAV STOCK SIGNALS V5
 
 on:
   workflow_dispatch:
   schedule:
-    - cron: '45 3 * * 1-5'
-    - cron: '0,15,30,45 4-9 * * 1-5'
-    - cron: '0 10 * * 1-5'
+    - cron: '15 10 * * 1-5'
+      timezone: 'Asia/Kolkata'   # 10:15 AM IST - Post 1st Hour Close
+    - cron: '45 13 * * 1-5'
+      timezone: 'Asia/Kolkata'   # 01:45 PM IST - Afternoon Momentum
+    - cron: '5 15 * * 1-5'
+      timezone: 'Asia/Kolkata'   # 03:05 PM IST - Swing / Closing Setup
 
 permissions:
   contents: write
@@ -38,14 +40,18 @@ jobs:
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
         run: python scanner.py
 
-      - name: Save confirmation state
+      - name: Save signal state
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add scanner_state.json
-          if git diff --cached --quiet; then
-            echo "No confirmation-state changes."
+          if [ -f v5_signal_state.json ]; then
+            git add v5_signal_state.json
+            if git diff --cached --quiet; then
+              echo "No signal-state changes."
+            else
+              git commit -m "Update V5 stock scanner state"
+              git push
+            fi
           else
-            git commit -m "Update stock scanner confirmation state"
-            git push
+            echo "v5_signal_state.json not found."
           fi
