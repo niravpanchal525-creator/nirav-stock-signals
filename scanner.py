@@ -1,527 +1,341 @@
-
 import os
 import json
-import math
-import urllib.request
-import urllib.parse
-import urllib.error
-from datetime import datetime, time
-from zoneinfo import ZoneInfo
-
-import pandas as pd
+import time
+import logging
+import requests
 import numpy as np
+import pandas as pd
 import yfinance as yf
 
-# NIRAV STOCK SIGNALS V4
-# 50-stock scan | Intraday + Swing | Telegram alerts only
-# Experimental decision support. Manual execution only. No orders placed.
+# -------------------------------------------------------------------
+# CONFIGURATION & RISK SETTINGS
+# -------------------------------------------------------------------
+TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "YOUR_BOT_TOKEN")
+TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "YOUR_CHAT_ID")
+STATE_FILE = "v5_signal_state.json"
 
-IST = ZoneInfo("Asia/Kolkata")
-MAX_TRADE_VALUE = 25000
-MAX_RISK_PER_TRADE = 223
-STATE_FILE = "scanner_state.json"
-NIFTY_SYMBOL = "^NSEI"
+TOTAL_CAPITAL = float(os.getenv("TOTAL_CAPITAL", "100000"))  # ₹1,00,000 default
+RISK_PCT_NIFTY50 = 0.01    # 1.0% max capital risk per Nifty 50 trade
+RISK_PCT_MOMENTUM = 0.005  # 0.5% max capital risk per Momentum trade
+REQUEST_DELAY_SEC = 0.3    # Jitter between yfinance calls to prevent HTTP 429
 
-STOCKS = [
-    "ADANIENT.NS", "ADANIPORTS.NS", "APOLLOHOSP.NS", "ASIANPAINT.NS",
-    "AXISBANK.NS", "BAJAJ-AUTO.NS", "BAJAJFINSV.NS", "BAJFINANCE.NS",
-    "BEL.NS", "BHARTIARTL.NS", "BSE.NS", "CIPLA.NS", "COALINDIA.NS",
-    "DRREDDY.NS", "EICHERMOT.NS", "ETERNAL.NS", "GRASIM.NS",
-    "HCLTECH.NS", "HDFCBANK.NS", "HDFCLIFE.NS", "HINDALCO.NS",
-    "HINDUNILVR.NS", "ICICIBANK.NS", "INDIGO.NS", "INFY.NS", "ITC.NS",
-    "JIOFIN.NS", "JSWSTEEL.NS", "KOTAKBANK.NS", "LT.NS", "M&M.NS",
-    "MARUTI.NS", "MAXHEALTH.NS", "NESTLEIND.NS", "NTPC.NS", "ONGC.NS",
-    "POWERGRID.NS", "RELIANCE.NS", "SBILIFE.NS", "SBIN.NS",
-    "SHRIRAMFIN.NS", "SUNPHARMA.NS", "TATACONSUM.NS", "TATASTEEL.NS",
-    "TCS.NS", "TECHM.NS", "TITAN.NS", "TMPV.NS", "TRENT.NS",
-    "ULTRACEMCO.NS",
+# Universe 1: Complete NIFTY 50 List
+NIFTY_50_TICKERS = [
+    "HDFCBANK.NS", "ICICIBANK.NS", "RELIANCE.NS", "BHARTIARTL.NS", "LT.NS",
+    "SBIN.NS", "INFY.NS", "AXISBANK.NS", "KOTAKBANK.NS", "BAJFINANCE.NS",
+    "M&M.NS", "ITC.NS", "ETERNAL.NS", "TCS.NS", "SUNPHARMA.NS",
+    "TITAN.NS", "HINDUNILVR.NS", "MARUTI.NS", "BSE.NS", "NTPC.NS",
+    "ADANIPORTS.NS", "TATASTEEL.NS", "ULTRACEMCO.NS", "BEL.NS", "HCLTECH.NS",
+    "SHRIRAMFIN.NS", "HINDALCO.NS", "JSWSTEEL.NS", "INDIGO.NS", "POWERGRID.NS",
+    "ASIANPAINT.NS", "GRASIM.NS", "BAJAJ-AUTO.NS", "TECHM.NS", "BAJAJFINSV.NS",
+    "EICHERMOT.NS", "TRENT.NS", "COALINDIA.NS", "NESTLEIND.NS", "ADANIENT.NS",
+    "APOLLOHOSP.NS", "ONGC.NS", "DRREDDY.NS", "SBILIFE.NS", "CIPLA.NS",
+    "JIOFIN.NS", "MAXHEALTH.NS", "TATACONSUM.NS", "HDFCLIFE.NS", "TMPV.NS"
 ]
 
+# Universe 2 Fallback: High-Beta Liquid F&O Pool (non-overlapping with Nifty 50)
+FALLBACK_MOMENTUM_TICKERS = [
+    "JINDALSTEL.NS", "VEDL.NS", "HAL.NS", "BHEL.NS", "DIXON.NS",
+    "POLYCAB.NS", "PERSISTENT.NS", "COFORGE.NS", "KPITTECH.NS", "DLF.NS",
+    "GODREJPROP.NS", "PFC.NS", "RECLTD.NS", "CHOLAFIN.NS", "FEDERALBNK.NS",
+    "TATAPOWER.NS", "IRCTC.NS", "MCX.NS", "CDSL.NS", "MAZDOCK.NS"
+]
 
-def now_ist():
-    return datetime.now(IST)
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(message)s"
+)
+
+# -------------------------------------------------------------------
+# STATE ENGINE (ANTI-WHIPSAW & DUPLICATE SUPPRESSION)
+# -------------------------------------------------------------------
+def load_state() -> dict:
+    if os.path.exists(STATE_FILE):
+        try:
+            with open(STATE_FILE, "r") as f:
+                return json.load(f)
+        except Exception as e:
+            logging.error(f"Failed to load state: {e}")
+    return {}
 
 
-def timestamp():
-    return now_ist().strftime("%d-%m-%Y %H:%M:%S IST")
-
-
-def load_state():
+def save_state(state: dict) -> None:
     try:
-        with open(STATE_FILE, "r", encoding="utf-8") as f:
-            value = json.load(f)
-            return value if isinstance(value, dict) else {}
-    except (FileNotFoundError, json.JSONDecodeError):
-        return {}
+        with open(STATE_FILE, "w") as f:
+            json.dump(state, f, indent=2)
+    except Exception as e:
+        logging.error(f"Failed to save state: {e}")
 
 
-def save_state(state):
-    temporary = STATE_FILE + ".tmp"
-    with open(temporary, "w", encoding="utf-8") as f:
-        json.dump(state, f, indent=2)
-    os.replace(temporary, STATE_FILE)
+def should_alert(ticker: str, signal_type: str, state: dict) -> bool:
+    """Fire Telegram alert only on a new signal state transition."""
+    last_signal = state.get(ticker, "NONE")
+    if signal_type != "NONE" and signal_type != last_signal:
+        state[ticker] = signal_type
+        return True
+    elif signal_type == "NONE" and last_signal != "NONE":
+        state[ticker] = "NONE"
+    return False
 
 
-def extract_symbol_frame(data, symbol):
-    if data is None or data.empty:
-        return None
+# -------------------------------------------------------------------
+# UNIVERSE 2: LIVE NSE MOMENTUM FETCHER (NO LOCAL FILES NEEDED)
+# -------------------------------------------------------------------
+def fetch_live_nse_gainers(min_turnover_cr: float = 50.0, min_price: float = 50.0) -> list:
+    """
+    Fetches Most Active by Value & Volume directly from NSE live endpoints.
+    Falls back to FALLBACK_MOMENTUM_TICKERS if NSE throttles cloud runner IPs.
+    """
+    discovered_symbols = set()
+    headers = {
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) "
+            "Chrome/124.0.0.0 Safari/537.36"
+        ),
+        "Accept": "application/json, text/plain, */*",
+        "Referer": "https://www.nseindia.com/market-data/live-market-indices",
+        "Accept-Language": "en-US,en;q=0.9",
+        "Accept-Encoding": "gzip, deflate, br"
+    }
 
-    if not isinstance(data.columns, pd.MultiIndex):
-        if symbol == NIFTY_SYMBOL:
-            frame = data.copy()
-        else:
-            return None
-    else:
-        frame = None
-        level0 = data.columns.get_level_values(0)
-        level1 = data.columns.get_level_values(1)
-        if symbol in level0:
-            frame = data[symbol].copy()
-        elif symbol in level1:
-            frame = data.xs(symbol, axis=1, level=1).copy()
+    session = requests.Session()
+    session.headers.update(headers)
 
-        if frame is None:
-            return None
+    endpoints = [
+        "https://www.nseindia.com/api/live-analysis-most-active-securities?index=value",
+        "https://www.nseindia.com/api/live-analysis-most-active-securities?index=volume"
+    ]
 
-    frame.columns = [str(c).title() for c in frame.columns]
-    needed = ["Open", "High", "Low", "Close", "Volume"]
-    if not all(c in frame.columns for c in needed):
-        return None
-    frame = frame[needed].dropna(subset=["Open", "High", "Low", "Close"])
-    return frame.sort_index() if not frame.empty else None
-
-
-def download_batch(period, interval):
-    print(f"Downloading stock batch: {period}, {interval}")
     try:
-        raw = yf.download(
-            tickers=STOCKS, period=period, interval=interval,
-            group_by="ticker", auto_adjust=True, threads=True,
-            progress=False, timeout=45,
-        )
-        output = {}
-        for symbol in STOCKS:
-            try:
-                frame = extract_symbol_frame(raw, symbol)
-                if frame is not None and not frame.empty:
-                    output[symbol] = frame
-            except Exception as exc:
-                print(f"{symbol}: extraction error: {exc}")
-        print(f"Successfully downloaded {len(output)} of {len(STOCKS)} stocks.")
-        missing = [s for s in STOCKS if s not in output]
-        if missing:
-            print("Missing stock data:", ", ".join(missing))
-        return output
-    except Exception as exc:
-        print(f"Stock batch download failed: {exc}")
-        return {}
+        # Warm up session cookies
+        session.get("https://www.nseindia.com", timeout=10)
+        time.sleep(0.5)
+
+        for url in endpoints:
+            res = session.get(url, timeout=10)
+            if res.status_code == 200:
+                rows = res.json().get("data", [])
+                for row in rows:
+                    price = float(row.get("lastPrice", 0) or 0)
+                    turnover_cr = float(row.get("totalTradedValue", 0) or 0) / 1e7
+                    symbol = str(row.get("symbol", "")).strip().upper()
+
+                    if (
+                        symbol
+                        and not symbol.startswith("NIFTY")
+                        and price >= min_price
+                        and turnover_cr >= min_turnover_cr
+                    ):
+                        discovered_symbols.add(f"{symbol}.NS")
+
+    except Exception as e:
+        logging.warning(f"NSE live fetch unavailable ({e}). Switching to fallback pool.")
+
+    if not discovered_symbols:
+        logging.info("Using curated high-beta F&O fallback pool for Universe 2.")
+        return FALLBACK_MOMENTUM_TICKERS
+
+    return sorted(list(discovered_symbols))
 
 
-def download_nifty_intraday():
-    print("Downloading NIFTY 50 index data for market filter.")
-    try:
-        raw = yf.download(
-            tickers=NIFTY_SYMBOL, period="5d", interval="5m",
-            auto_adjust=True, progress=False, threads=False, timeout=30,
-        )
-        frame = extract_symbol_frame(raw, NIFTY_SYMBOL)
-        if frame is None:
-            print("NIFTY index data unavailable; intraday BUY/SELL signals disabled.")
-            return None
-        return frame
-    except Exception as exc:
-        print(f"NIFTY index download failed: {exc}")
-        return None
+# -------------------------------------------------------------------
+# TECHNICAL INDICATOR SUITE (EMA, RSI, RVOL, VWAP)
+# -------------------------------------------------------------------
+def compute_indicators(df: pd.DataFrame) -> pd.DataFrame:
+    # Moving Averages
+    df["EMA20"] = df["Close"].ewm(span=20, adjust=False).mean()
+    df["EMA50"] = df["Close"].ewm(span=50, adjust=False).mean()
+
+    # Relative Volume (RVOL) = Current Volume / 20-Day Average Volume
+    df["VOL_SMA20"] = df["Volume"].rolling(window=20).mean()
+    df["RVOL"] = df["Volume"] / df["VOL_SMA20"].replace(0, np.nan)
+
+    # RSI (14)
+    delta = df["Close"].diff()
+    gain = delta.where(delta > 0, 0.0).rolling(window=14).mean()
+    loss = (-delta.where(delta < 0, 0.0)).rolling(window=14).mean()
+    rs = gain / loss.replace(0, np.nan)
+    df["RSI"] = 100.0 - (100.0 / (1.0 + rs))
+
+    # Anchored 3-Month Volume-Weighted Benchmark (VWAP Proxy)
+    typical_price = (df["High"] + df["Low"] + df["Close"]) / 3.0
+    cum_vol = df["Volume"].cumsum().replace(0, np.nan)
+    df["VWAP"] = (typical_price * df["Volume"]).cumsum() / cum_vol
+
+    return df
 
 
-def prepare_index(frame):
-    frame = frame.copy()
-    if frame.index.tz is None:
-        frame.index = frame.index.tz_localize("UTC")
-    frame.index = frame.index.tz_convert(IST)
-    frame = frame[~frame.index.duplicated(keep="last")]
-    return frame.sort_index()
-
-
-def calculate_rsi(series, period=14):
-    delta = series.diff()
-    gain = delta.clip(lower=0)
-    loss = -delta.clip(upper=0)
-    avg_gain = gain.ewm(alpha=1 / period, min_periods=period, adjust=False).mean()
-    avg_loss = loss.ewm(alpha=1 / period, min_periods=period, adjust=False).mean()
-    rs = avg_gain / avg_loss.replace(0, np.nan)
-    result = 100 - (100 / (1 + rs))
-    result = result.mask((avg_loss == 0) & (avg_gain > 0), 100)
-    result = result.mask((avg_gain == 0) & (avg_loss > 0), 0)
-    return result.fillna(50)
-
-
-def add_indicators(frame):
-    frame = frame.copy()
-    for span in (9, 21, 20, 50, 12, 26):
-        frame[f"EMA{span}"] = frame["Close"].ewm(span=span, adjust=False).mean()
-    frame["RSI"] = calculate_rsi(frame["Close"])
-    frame["MACD"] = frame["EMA12"] - frame["EMA26"]
-    frame["MACD_SIGNAL"] = frame["MACD"].ewm(span=9, adjust=False).mean()
-    frame["MACD_HIST"] = frame["MACD"] - frame["MACD_SIGNAL"]
-    previous_close = frame["Close"].shift(1)
-    true_range = pd.concat([
-        frame["High"] - frame["Low"],
-        (frame["High"] - previous_close).abs(),
-        (frame["Low"] - previous_close).abs(),
-    ], axis=1).max(axis=1)
-    frame["ATR"] = true_range.rolling(14).mean()
-    return frame
-
-
-def calculate_quantity(entry, stop):
-    risk_per_share = abs(entry - stop)
-    if not math.isfinite(risk_per_share) or risk_per_share <= 0 or entry <= 0:
+def calculate_position_size(entry: float, sl: float, risk_pct: float) -> int:
+    """Calculates share quantity based on fixed capital-at-risk per trade."""
+    risk_per_share = entry - sl
+    if risk_per_share <= 0:
         return 0
-    risk_qty = math.floor(MAX_RISK_PER_TRADE / risk_per_share)
-    value_qty = math.floor(MAX_TRADE_VALUE / entry)
-    return max(0, min(risk_qty, value_qty))
+    max_risk_amount = TOTAL_CAPITAL * risk_pct
+    qty = int(max_risk_amount // risk_per_share)
+    # Cap position value to 25% of total capital to prevent over-concentration
+    max_affordable_qty = int((TOTAL_CAPITAL * 0.25) // entry)
+    return max(1, min(qty, max_affordable_qty)) if max_affordable_qty >= 1 else 0
 
 
-def buy_levels(price, atr):
-    if not math.isfinite(atr) or atr <= 0:
-        return None
-    distance = atr * 1.5
-    stop = price - distance
-    quantity = calculate_quantity(price, stop)
-    if quantity < 1:
-        return None
-    return {
-        "entry": price,
-        "stop": stop,
-        "target1": price + 2 * distance,
-        "target2": price + 3 * distance,
-        "quantity": quantity,
-        "planned_risk": quantity * distance,
-    }
-
-
-def apply_confirmation(key, buy_now, buy_previous, sell_now, sell_previous,
-                       candle_time, state):
-    signal = "BUY" if buy_now and buy_previous else (
-        "SELL" if sell_now and sell_previous else None
-    )
-    existing = state.get(key, {})
-
-    if signal is None:
-        if not buy_now and not sell_now:
-            state.pop(key, None)
-        return None
-
-    if existing.get("signal") == signal:
-        return None
-
-    state[key] = {"signal": signal, "candle_time": candle_time}
-    return signal
-
-
-def nifty_intraday_bias(nifty_raw):
-    if nifty_raw is None or nifty_raw.empty:
-        return None, "NIFTY data unavailable"
-
-    data = prepare_index(nifty_raw)
-    current = now_ist()
-    completed_before = pd.Timestamp(
-        current.replace(second=0, microsecond=0)
-    ).floor("5min")
-    data = data[data.index + pd.Timedelta(minutes=5) <= completed_before]
-    data = data[
-        (data.index.time >= time(9, 15)) &
-        (data.index.time <= time(15, 25)) &
-        (data.index.date == current.date())
-    ]
-    if len(data) < 2:
-        return None, "NIFTY has insufficient completed candles"
-
-    typical = (data["High"] + data["Low"] + data["Close"]) / 3
-    volume_sum = data["Volume"].cumsum().replace(0, np.nan)
-    data["VWAP"] = (typical * data["Volume"]).cumsum() / volume_sum
-    latest = data.iloc[-1]
-    age = current - data.index[-1].to_pydatetime()
-    if current.time() < time(15, 30) and age.total_seconds() > 15 * 60:
-        return None, "NIFTY data is stale"
-
-    if latest["Close"] > latest["VWAP"]:
-        return "BUY", "NIFTY above VWAP"
-    if latest["Close"] < latest["VWAP"]:
-        return "SELL", "NIFTY below VWAP"
-    return None, "NIFTY at VWAP"
-
-
-def intraday_scan(symbol, raw, nifty_bias, state):
-    if raw is None or raw.empty or nifty_bias is None:
-        return None
-
-    data = prepare_index(raw)
-    current = now_ist()
-    completed_before = pd.Timestamp(
-        current.replace(second=0, microsecond=0)
-    ).floor("5min")
-    data = data[data.index + pd.Timedelta(minutes=5) <= completed_before]
-    data = data[
-        (data.index.time >= time(9, 15)) &
-        (data.index.time <= time(15, 25)) &
-        (data.index.date == current.date())
-    ]
-    if len(data) < 22:
-        return None
-
-    latest_time = data.index[-1]
-    age = current - latest_time.to_pydatetime()
-    if current.time() < time(15, 30) and age.total_seconds() > 15 * 60:
-        return None
-
-    typical = (data["High"] + data["Low"] + data["Close"]) / 3
-    data["VWAP"] = (
-        (typical * data["Volume"]).cumsum() /
-        data["Volume"].cumsum().replace(0, np.nan)
-    )
-    data["VolumeAvg20"] = data["Volume"].shift(1).rolling(20).mean()
-    data = add_indicators(data).dropna()
-    if len(data) < 2:
-        return None
-
-    previous, latest = data.iloc[-2], data.iloc[-1]
-
-    def buy(row):
-        return (
-            nifty_bias == "BUY" and
-            row["Close"] > row["VWAP"] and
-            row["EMA9"] > row["EMA21"] and
-            row["Close"] > row["EMA9"] and
-            55 <= row["RSI"] <= 68 and
-            row["VolumeAvg20"] > 0 and
-            row["Volume"] >= 1.5 * row["VolumeAvg20"]
-        )
-
-    def sell(row):
-        return (
-            nifty_bias == "SELL" and
-            row["Close"] < row["VWAP"] and
-            row["EMA9"] < row["EMA21"] and
-            row["Close"] < row["EMA9"] and
-            32 <= row["RSI"] <= 45 and
-            row["VolumeAvg20"] > 0 and
-            row["Volume"] >= 1.5 * row["VolumeAvg20"]
-        )
-
-    key = f"INTRADAY_{symbol}"
-    signal = apply_confirmation(
-        key, buy(latest), buy(previous), sell(latest), sell(previous),
-        latest.name.isoformat(), state
-    )
-    if signal is None:
-        return None
-
-    result = {
-        "symbol": symbol, "style": "INTRADAY", "signal": signal,
-        "price": float(latest["Close"]), "rsi": float(latest["RSI"]),
-        "time": latest.name.isoformat(), "nifty_bias": nifty_bias,
-    }
-    if signal == "BUY":
-        levels = buy_levels(float(latest["Close"]), float(latest["ATR"]))
-        if levels is None:
-            state.pop(key, None)
+# -------------------------------------------------------------------
+# REGIME-SPECIFIC STRATEGY EVALUATOR
+# -------------------------------------------------------------------
+def evaluate_stock(ticker: str, universe_type: str):
+    try:
+        df = yf.download(ticker, period="3mo", interval="1d", progress=False)
+        if df is None or df.empty or len(df) < 50:
             return None
-        result.update(levels)
-    return result
 
+        # Flatten MultiIndex columns returned by recent yfinance versions
+        if isinstance(df.columns, pd.MultiIndex):
+            df.columns = df.columns.get_level_values(0)
 
-def swing_scan(symbol, raw, state):
-    if raw is None or raw.empty:
-        return None
+        df = compute_indicators(df)
+        curr = df.iloc[-1]
+        prev = df.iloc[-2]
 
-    data = prepare_index(raw)
-    current = now_ist()
-    if current.time() < time(15, 30):
-        data = data[data.index.date < current.date()]
-    else:
-        data = data[data.index.date <= current.date()]
+        price = round(float(curr["Close"]), 2)
+        rsi = round(float(curr["RSI"]), 2) if not np.isnan(curr["RSI"]) else 50.0
+        rvol = round(float(curr["RVOL"]), 2) if not np.isnan(curr["RVOL"]) else 1.0
+        vwap = round(float(curr["VWAP"]), 2) if not np.isnan(curr["VWAP"]) else price
 
-    if len(data) < 55:
-        return None
-    if (current.date() - data.index[-1].date()).days > 7:
-        return None
-
-    data["VolumeAvg20"] = data["Volume"].shift(1).rolling(20).mean()
-    data = add_indicators(data).dropna()
-    if len(data) < 2:
-        return None
-
-    previous, latest = data.iloc[-2], data.iloc[-1]
-
-    def buy(row):
-        return (
-            row["Close"] > row["EMA20"] and
-            row["EMA20"] > row["EMA50"] and
-            55 <= row["RSI"] <= 68 and
-            row["VolumeAvg20"] > 0 and
-            row["Volume"] >= 1.3 * row["VolumeAvg20"] and
-            row["MACD_HIST"] > 0
-        )
-
-    def sell(row):
-        return (
-            row["Close"] < row["EMA20"] and
-            row["EMA20"] < row["EMA50"] and
-            32 <= row["RSI"] <= 45 and
-            row["VolumeAvg20"] > 0 and
-            row["Volume"] >= 1.3 * row["VolumeAvg20"] and
-            row["MACD_HIST"] < 0
-        )
-
-    key = f"SWING_{symbol}"
-    signal = apply_confirmation(
-        key, buy(latest), buy(previous), sell(latest), sell(previous),
-        latest.name.isoformat(), state
-    )
-    if signal is None:
-        return None
-
-    result = {
-        "symbol": symbol, "style": "SWING", "signal": signal,
-        "price": float(latest["Close"]), "rsi": float(latest["RSI"]),
-        "time": latest.name.isoformat(),
-    }
-    if signal == "BUY":
-        levels = buy_levels(float(latest["Close"]), float(latest["ATR"]))
-        if levels is None:
-            state.pop(key, None)
-            return None
-        result.update(levels)
-    return result
-
-
-def format_result(result):
-    symbol = result["symbol"].replace(".NS", "")
-    lines = [
-        f"{'🟢 BUY' if result['signal'] == 'BUY' else '🔴 SELL - EXIT REVIEW'}",
-        f"{symbol} | {result['style']}",
-        f"Price: Rs. {result['price']:.2f}",
-    ]
-    if result["signal"] == "BUY":
-        lines.extend([
-            f"Entry: Rs. {result['entry']:.2f}",
-            f"Stop-loss: Rs. {result['stop']:.2f}",
-            f"Target 1 (2R): Rs. {result['target1']:.2f}",
-            f"Target 2 (3R): Rs. {result['target2']:.2f}",
-            f"Indicative quantity: {result['quantity']}",
-            f"Estimated planned risk: Rs. {result['planned_risk']:.2f}",
-        ])
-    else:
-        lines.append("Review an existing delivery holding only; no short selling.")
-        lines.append("Actual holding quantity is not connected or verified.")
-    lines.append(f"RSI: {result['rsi']:.1f}")
-    lines.append(f"Completed candle: {result['time']}")
-    if "nifty_bias" in result:
-        lines.append(f"Market filter: {result['nifty_bias']}")
-    return "\n".join(lines)
-
-
-def split_message(message, limit=3900):
-    lines, chunks, current = message.split("\n"), [], ""
-    for line in lines:
-        candidate = current + ("\n" if current else "") + line
-        if len(candidate) > limit and current:
-            chunks.append(current)
-            current = line
-        else:
-            current = candidate
-    if current:
-        chunks.append(current)
-    return chunks
-
-
-def send_telegram(message):
-    token = os.environ.get("TELEGRAM_BOT_TOKEN")
-    chat_id = os.environ.get("TELEGRAM_CHAT_ID")
-    if not token or not chat_id:
-        raise RuntimeError("Telegram secrets are missing.")
-
-    url = f"https://api.telegram.org/bot{token}/sendMessage"
-    for chunk in split_message(message):
-        payload = urllib.parse.urlencode({
-            "chat_id": chat_id, "text": chunk
-        }).encode("utf-8")
-        request = urllib.request.Request(url, data=payload)
-        try:
-            with urllib.request.urlopen(request, timeout=25) as response:
-                result = json.loads(response.read().decode("utf-8"))
-            if not result.get("ok"):
-                raise RuntimeError("Telegram rejected a message.")
-        except urllib.error.HTTPError as exc:
-            body = exc.read().decode("utf-8", errors="replace")
-            raise RuntimeError(f"Telegram HTTP {exc.code}: {body}") from exc
-
-
-def main():
-    print("NIRAV STOCK SIGNALS V4")
-    print("Scan time:", timestamp())
-    print("Stock universe:", len(STOCKS))
-    print("Manual execution only. No orders placed.")
-
-    state = load_state()
-    intraday_data = download_batch("5d", "5m")
-    swing_data = download_batch("6mo", "1d")
-    nifty_raw = download_nifty_intraday()
-    nifty_bias, nifty_reason = nifty_intraday_bias(nifty_raw)
-    print("NIFTY intraday filter:", nifty_reason)
-
-    alerts = []
-    for symbol in STOCKS:
-        try:
-            alert = intraday_scan(
-                symbol, intraday_data.get(symbol), nifty_bias, state
+        # UNIVERSE 1: NIFTY 50 (2-Candle Trend Confirmation / EMA Cross)
+        if universe_type == "NIFTY 50":
+            ema_cross = (prev["EMA20"] <= prev["EMA50"]) and (curr["EMA20"] > curr["EMA50"])
+            trend_aligned = (
+                (curr["EMA20"] > curr["EMA50"])
+                and (curr["Close"] > curr["EMA20"])
+                and (prev["Close"] > prev["EMA20"])
             )
-            if alert:
-                alerts.append(alert)
-        except Exception as exc:
-            print(f"Intraday scan error {symbol}: {exc}")
 
-        try:
-            alert = swing_scan(symbol, swing_data.get(symbol), state)
-            if alert:
-                alerts.append(alert)
-        except Exception as exc:
-            print(f"Swing scan error {symbol}: {exc}")
+            if (ema_cross or trend_aligned) and (52.0 <= rsi <= 68.0):
+                sl = round(min(float(curr["Low"]), float(prev["Low"])) * 0.99, 2)
+                if sl >= price:
+                    sl = round(price * 0.97, 2)
+                target = round(price + (price - sl) * 2.0, 2)  # 1:2 R:R
+                qty = calculate_position_size(price, sl, RISK_PCT_NIFTY50)
+
+                return {
+                    "ticker": ticker,
+                    "universe": "NIFTY 50",
+                    "action": "BUY (TREND CONTINUATION)",
+                    "price": price,
+                    "sl": sl,
+                    "target": target,
+                    "qty": qty,
+                    "rvol": rvol,
+                    "rsi": rsi,
+                    "state_key": "BUY_TREND"
+                }
+
+        # UNIVERSE 2: NSE MOMENTUM (RVOL >= 1.8x + Above VWAP + Bullish Candle)
+        elif universe_type == "NSE_MOMENTUM":
+            volume_breakout = rvol >= 1.8
+            above_vwap = price > vwap
+            bullish_body = float(curr["Close"]) > float(curr["Open"])
+
+            if volume_breakout and above_vwap and bullish_body and (60.0 <= rsi <= 76.0):
+                sl = round(float(curr["Low"]) * 0.985, 2)
+                if sl >= price:
+                    sl = round(price * 0.96, 2)
+                target = round(price + (price - sl) * 2.5, 2)  # 1:2.5 R:R
+                qty = calculate_position_size(price, sl, RISK_PCT_MOMENTUM)
+
+                return {
+                    "ticker": ticker,
+                    "universe": "NSE MOMENTUM",
+                    "action": "BUY (VOLUME BREAKOUT)",
+                    "price": price,
+                    "sl": sl,
+                    "target": target,
+                    "qty": qty,
+                    "rvol": rvol,
+                    "rsi": rsi,
+                    "state_key": "BUY_MOMENTUM"
+                }
+
+    except Exception as e:
+        logging.error(f"Error evaluating {ticker}: {e}")
+
+    return None
+
+
+# -------------------------------------------------------------------
+# TELEGRAM DISPATCHER
+# -------------------------------------------------------------------
+def send_telegram_alert(sig: dict) -> bool:
+    if TELEGRAM_BOT_TOKEN == "YOUR_BOT_TOKEN" or TELEGRAM_CHAT_ID == "YOUR_CHAT_ID":
+        logging.warning(f"Telegram credentials not set. Dry-run signal: {sig}")
+        return False
+
+    tag = "💎 `[NIFTY 50 BLUECHIP]`" if sig["universe"] == "NIFTY 50" else "⚡ `[VOLUME BREAKOUT]`"
+    msg = (
+        f"{tag} *NIRAV SIGNALS V5*\n\n"
+        f"🎯 *Stock:* `{sig['ticker']}`\n"
+        f"🏷️ *Setup:* {sig['action']}\n"
+        f"💵 *Entry Price:* ₹{sig['price']}\n"
+        f"🛑 *Stop Loss:* ₹{sig['sl']}\n"
+        f"🎯 *Target:* ₹{sig['target']}\n"
+        f"📦 *Suggested Qty:* {sig['qty']} shares\n"
+        f"📊 *Relative Volume:* {sig['rvol']}x\n"
+        f"📈 *RSI (14):* {sig['rsi']}\n\n"
+        f"⚠️ _Enforce hard SL. Skip if price gaps >1.5% past entry._"
+    )
+    url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
+    payload = {
+        "chat_id": TELEGRAM_CHAT_ID,
+        "text": msg,
+        "parse_mode": "Markdown"
+    }
+
+    try:
+        res = requests.post(url, json=payload, timeout=10)
+        if res.status_code != 200:
+            logging.error(f"Telegram API error ({res.status_code}): {res.text}")
+        return res.status_code == 200
+    except Exception as e:
+        logging.error(f"Telegram dispatch failed: {e}")
+        return False
+
+
+# -------------------------------------------------------------------
+# MAIN PIPELINE
+# -------------------------------------------------------------------
+def run_v5_pipeline():
+    logging.info("Starting NIRAV STOCK SIGNALS V5...")
+    state = load_state()
+
+    universe_1 = NIFTY_50_TICKERS
+    dynamic_universe = fetch_live_nse_gainers()
+    universe_2 = [t for t in dynamic_universe if t not in universe_1]
+
+    logging.info(f"Universe 1 (Nifty 50): {len(universe_1)} stocks")
+    logging.info(f"Universe 2 (Momentum): {len(universe_2)} stocks")
+
+    alerts_sent = 0
+
+    for ticker in universe_1:
+        sig = evaluate_stock(ticker, "NIFTY 50")
+        state_key = sig["state_key"] if sig else "NONE"
+        if should_alert(ticker, state_key, state) and sig:
+            if send_telegram_alert(sig):
+                alerts_sent += 1
+                logging.info(f"Alert sent: {ticker} [NIFTY 50]")
+        time.sleep(REQUEST_DELAY_SEC)
+
+    for ticker in universe_2:
+        sig = evaluate_stock(ticker, "NSE_MOMENTUM")
+        state_key = sig["state_key"] if sig else "NONE"
+        if should_alert(ticker, state_key, state) and sig:
+            if send_telegram_alert(sig):
+                alerts_sent += 1
+                logging.info(f"Alert sent: {ticker} [MOMENTUM]")
+        time.sleep(REQUEST_DELAY_SEC)
 
     save_state(state)
-
-    header = (
-        "NIRAV STOCK SIGNALS V4\n"
-        f"Scan time: {timestamp()}\n"
-        f"Universe: {len(STOCKS)} configured stocks\n"
-        "Only confirmed qualifying signals are shown.\n"
-        "Two completed candles required for each signal.\n"
-        "SELL = exit review of an existing holding only.\n"
-        "No holdings connection. No orders placed.\n"
-        "Experimental signals; verify data and conditions manually.\n"
-    )
-
-    if alerts:
-        sections = []
-        for alert in alerts:
-            sections.append(format_result(alert))
-        message = header + "\n\n--------------------\n\n".join(sections)
-    else:
-        message = header + "\nNo valid confirmed BUY or SELL exit-review signals on this scan."
-
-    message += (
-        "\n\nRisk/quantity estimates are theoretical and do not check "
-        "Groww cash, collateral, margin, holdings, or available funds. "
-        "Yahoo Finance data can be delayed, incomplete, or incorrect. "
-        "This scanner is not backtested or a guarantee of performance."
-    )
-
-    print(message)
-    send_telegram(message)
-    print("Telegram notification sent.")
+    logging.info(f"V5 scan complete. Total alerts dispatched: {alerts_sent}")
 
 
 if __name__ == "__main__":
-    main()
+    run_v5_pipeline()
